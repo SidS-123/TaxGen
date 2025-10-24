@@ -1,0 +1,25 @@
+{
+  "full_name": "Allison Hill",
+  "address": "18196 Anthony Forge",
+  "city": "New Carolyn",
+  "state": "OH",
+  "zip_code": "26563",
+  "email": "lrobinson@example.com",
+  "phone": "3268542351",
+  "ssn": "100-46-5636",
+  "employer": "Roman-Blair",
+  "occupation": "Trade mark attorney",
+  "income": 91154.14,
+  "seed": 42,
+  "accounts": [
+    {
+      "account_id": "ACCT-1",
+      "account_type": "checking",
+      "institution": "Sample Bank",
+      "balance": 1100.04,
+      "open_date": null,
+      "credit_limit": null,
+      "currency": "USD"
+    }
+  ]
+}

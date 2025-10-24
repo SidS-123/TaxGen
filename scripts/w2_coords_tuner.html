@@ -1,0 +1,244 @@
+<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8">
+  <title>W-2 Coords Tuner</title>
+  <div class="wrapper">
+    <div id="canvas" style="margin-top:12px; width:820px; height:524px">
+      <div class="grid" id="gridLayer" style="display:none"></div>
+      <img id="tpl" src="" alt="template" style="display:block; width:820px; height:524px; object-fit:contain"/>
+    </div>
+
+    <div class="controls">
+      <h2>W-2 Coords Tuner</h2>
+      <div class="toolbar">
+        <input id="imgPath" value="data/w2_template_42.png" style="flex:1; padding:6px; border-radius:6px; border:1px solid #e4e7ef" />
+        <button class="btn" id="loadBtn">Load</button>
+      </div>
+      <div class="field-row"><button id="resetBtn" class="btn secondary">Reset Labels</button> <label class="muted">Grid <input type="checkbox" id="toggleGrid" style="margin-left:8px"></label></div>
+
+      <div class="field-row">Fields: <select id="fieldSelect" style="flex:1"></select> <button class="btn" id="addBtn">Add</button></div>
+      <div class="field-row">Font size: <input id="fontSize" type="number" class="small" value="12"> Align: <select id="align"><option>left</option><option>center</option><option>right</option></select></div>
+      <div class="field-row">Preview text: <input id="previewText" value="TEXT" style="flex:1"></div>
+
+      <div class="field-row"><button class="btn" id="confirmBtn">Confirm & Save</button> <button id="downloadOverlay" class="btn secondary">Download Overlay PNG</button></div>
+
+      <div class="field-row">Propagate coords from selected: <select id="propagateMode"><option value="all">Apply X &amp; Y to all other fields</option><option value="x">Apply X to all other fields</option><option value="y">Apply Y to all other fields</option></select> <button id="propagateBtn" class="btn">Propagate</button></div>
+
+      <div class="footer muted">After saving, the JSON will be downloaded and copied to your clipboard. Paste into the Streamlit uploader or save to <code>data/w2_coords.json</code>.</div>
+      <div id="status" class="status" style="display:none"></div>
+    </div>
+  </div>
+    h2 { margin:0 0 8px 0 }
+    .footer { margin-top:10px; font-size:13px }
+    .status { margin-top:8px; padding:8px; border-radius:6px; background:#f1f6ff; color:var(--accent) }
+    .toolbar { display:flex; gap:8px; margin-bottom:8px }
+    .grid { position:absolute; inset:0; pointer-events:none; background-image: linear-gradient(to right, rgba(0,0,0,0.03) 1px, transparent 1px), linear-gradient(to bottom, rgba(0,0,0,0.03) 1px, transparent 1px); background-size:20px 20px }
+  </style>
+</head>
+<body>
+  <h2>W-2 Coords Tuner</h2>
+  <p>Drag the labels over the template to the desired positions. When done, click <b>Save JSON</b> to download coords you can use in the app.</p>
+  <div>
+    <label>Template image path: <input id="imgPath" value="data/w2_template_42.png" style="width:320px"></label>
+    <button id="loadBtn">Load</button>
+    <button id="resetBtn">Reset</button>
+  </div>
+  <div id="status" style="margin-top:8px;color:#444"></div>
+  <div id="canvas" style="margin-top:12px;">
+    <img id="tpl" src="" alt="template"/>
+  </div>
+
+  <div class="controls">
+    <div class="field-row">Fields: <select id="fieldSelect"></select> <button id="addBtn">Add Label</button></div>
+    <div class="field-row">Font size: <input id="fontSize" type="number" class="small" value="12"> Align: <select id="align"><option>left</option><option>center</option><option>right</option></select></div>
+    <div class="field-row">Preview text: <input id="previewText" value="TEXT"></div>
+    <div class="field-row"><button id="saveBtn">Save JSON</button> <button id="downloadOverlay">Download Overlay PNG</button></div>
+    <div class="field-row">Propagate coords from selected: <select id="propagateMode"><option value="all">Apply X &amp; Y to all other fields</option><option value="x">Apply X to all other fields</option><option value="y">Apply Y to all other fields</option></select> <button id="propagateBtn">Propagate</button></div>
+    <div class="field-row"><small>After saving, copy the JSON into your project and pass it as the <code>coords</code> mapping to <code>export_w2_template</code>.</small></div>
+  </div>
+
+<script>
+const fields = [
+  'employer_id','ssn','employer_name','employee_name','wages','federal_income_tax_withheld',
+  'social_security_wages','social_security_tax_withheld','medicare_wages','medicare_tax_withheld',
+  'dependent_care','retirement_deferrals','state','state_tax_withheld'
+];
+const fieldSelect = document.getElementById('fieldSelect');
+fields.forEach(f => { const o=document.createElement('option'); o.value=f; o.innerText=f; fieldSelect.appendChild(o); });
+
+const canvas = document.getElementById('canvas');
+const tpl = document.getElementById('tpl');
+const loadBtn = document.getElementById('loadBtn');
+const addBtn = document.getElementById('addBtn');
+const saveBtn = document.getElementById('saveBtn');
+const resetBtn = document.getElementById('resetBtn');
+const fontSizeInput = document.getElementById('fontSize');
+const alignSelect = document.getElementById('align');
+const previewText = document.getElementById('previewText');
+const downloadOverlay = document.getElementById('downloadOverlay');
+const imgPath = document.getElementById('imgPath');
+
+let labels = {};
+let dragging = null;
+let offset = {x:0,y:0};
+
+function loadImage(path){
+  const status = document.getElementById('status');
+  status.innerText = `Trying to load template: ${path}`;
+  tpl.onload = () => {
+    canvas.style.width = tpl.width + 'px';
+    canvas.style.height = tpl.height + 'px';
+    status.innerText = `Template loaded (${tpl.naturalWidth}x${tpl.naturalHeight}).`;
+    // reposition existing labels proportionally if size changed
+    Object.values(labels).forEach(lbl => {
+      // nothing for initial load
+    });
+  };
+  tpl.onerror = () => {
+    status.innerText = `Failed to load template: ${path}`;
+  };
+  tpl.src = path;
+}
+
+function tryLoadPaths(paths){
+  const status = document.getElementById('status');
+  let i = 0;
+  function tryNext(){
+    if(i >= paths.length){ status.innerText = 'Could not find template image. Use the Load button to try a different path or drag an image into the "Template image path" field.'; return; }
+    const p = paths[i++];
+    status.innerText = `Attempting: ${p}`;
+    const img = new Image();
+    img.onload = () => { loadImage(p); };
+    img.onerror = () => { tryNext(); };
+    img.src = p;
+  }
+  tryNext();
+}
+
+loadBtn.onclick = () => tryLoadPaths([imgPath.value.trim()]);
+resetBtn.onclick = () => {
+  Object.keys(labels).forEach(k => { const el = labels[k].el; el && el.remove(); }); labels = {}; }
+
+addBtn.onclick = () => {
+  const key = fieldSelect.value;
+  if(labels[key]){
+    alert('Label for this field already exists'); return;
+  }
+  const el = document.createElement('div');
+  el.className = 'label';
+  el.innerText = previewText.value || key;
+  el.style.left = '20px'; el.style.top = '20px';
+  el.style.fontSize = fontSizeInput.value + 'px';
+  canvas.appendChild(el);
+  labels[key] = {el, text: el.innerText, font_size: parseInt(fontSizeInput.value,10), align: alignSelect.value};
+  makeDraggable(el, key);
+}
+
+function makeDraggable(el, key){
+  el.onmousedown = (ev) => {
+    dragging = key;
+    const rect = el.getBoundingClientRect();
+    offset.x = ev.clientX - rect.left; offset.y = ev.clientY - rect.top;
+    ev.preventDefault();
+  };
+}
+
+document.onmousemove = (ev) => {
+  if(!dragging) return;
+  const el = labels[dragging].el;
+  const canvasRect = canvas.getBoundingClientRect();
+  let x = ev.clientX - canvasRect.left - offset.x;
+  let y = ev.clientY - canvasRect.top - offset.y;
+  // clamp
+  x = Math.max(0, Math.min(x, tpl.width - 10));
+  y = Math.max(0, Math.min(y, tpl.height - 10));
+  el.style.left = x + 'px'; el.style.top = y + 'px';
+};
+
+document.onmouseup = (ev) => { dragging = null; };
+
+saveBtn.onclick = () => {
+  if(!tpl.src){ alert('Load the template image first'); return; }
+  const obj = { image_size: {w: tpl.naturalWidth, h: tpl.naturalHeight}, coords: {} };
+  Object.keys(labels).forEach(k => {
+    const it = labels[k];
+    const rect = it.el.getBoundingClientRect();
+    const canvasRect = canvas.getBoundingClientRect();
+    const x = Math.round(rect.left - canvasRect.left);
+    const y = Math.round(rect.top - canvasRect.top);
+    obj.coords[k] = { x: x, y: y, align: it.align || 'left', font_size: it.font_size || 12 };
+  });
+  const dataStr = "data:text/json;charset=utf-8," + encodeURIComponent(JSON.stringify(obj, null, 2));
+  const a = document.createElement('a'); a.setAttribute('href', dataStr); a.setAttribute('download', 'w2_coords.json'); document.body.appendChild(a); a.click(); a.remove();
+};
+
+// allow downloading a merged overlay PNG for inspection
+downloadOverlay.onclick = () => {
+  if(!tpl.src){ alert('Load the template image first'); return; }
+  const cnv = document.createElement('canvas'); cnv.width = tpl.naturalWidth; cnv.height = tpl.naturalHeight;
+  const ctx = cnv.getContext('2d');
+  const img = new Image(); img.src = tpl.src; img.onload = () => {
+    ctx.drawImage(img, 0, 0, cnv.width, cnv.height);
+    Object.keys(labels).forEach(k => {
+      const it = labels[k];
+      const rect = it.el.getBoundingClientRect();
+      const canvasRect = canvas.getBoundingClientRect();
+      const x = Math.round(rect.left - canvasRect.left) * (cnv.width / canvasRect.width);
+      const y = Math.round(rect.top - canvasRect.top) * (cnv.height / canvasRect.height) + parseInt(it.el.style.fontSize || 12,10);
+      ctx.font = (it.font_size || 12) + 'px Arial';
+      ctx.fillStyle = 'black';
+      ctx.fillText(it.text || k, x, y);
+    });
+    const url = cnv.toDataURL('image/png');
+    const a = document.createElement('a'); a.href = url; a.download = 'w2_overlay.png'; document.body.appendChild(a); a.click(); a.remove();
+  };
+};
+
+// Propagation: copy coords from the selected label to all other labels
+const propagateBtn = document.getElementById('propagateBtn');
+const propagateMode = document.getElementById('propagateMode');
+propagateBtn.onclick = () => {
+  const key = fieldSelect.value;
+  if(!labels[key]){ alert('Select and add the source label first'); return; }
+  const srcEl = labels[key].el;
+  const canvasRect = canvas.getBoundingClientRect();
+  const srcRect = srcEl.getBoundingClientRect();
+  const srcX = Math.round(srcRect.left - canvasRect.left);
+  const srcY = Math.round(srcRect.top - canvasRect.top);
+  const mode = propagateMode.value;
+  Object.keys(labels).forEach(k => {
+    if(k === key) return; // skip source
+    const it = labels[k];
+    const el = it.el;
+    let curX = Math.round(el.getBoundingClientRect().left - canvasRect.left);
+    let curY = Math.round(el.getBoundingClientRect().top - canvasRect.top);
+    if(mode === 'all'){
+      el.style.left = srcX + 'px';
+      el.style.top = srcY + 'px';
+      it.x = srcX; it.y = srcY;
+    } else if(mode === 'x'){
+      el.style.left = srcX + 'px';
+      it.x = srcX;
+    } else if(mode === 'y'){
+      el.style.top = srcY + 'px';
+      it.y = srcY;
+    }
+  });
+};
+
+// quick load default
+// quick load default: try several likely relative paths
+window.onload = () => {
+  const candidates = [
+    imgPath.value.trim(),
+    'data/w2_template_42.png',
+    '../data/w2_template_42.png',
+    '../../data/w2_template_42.png',
+    '/data/w2_template_42.png'
+  ];
+  tryLoadPaths(candidates);
+};
+</script>
+</body>
+</html>
