@@ -1,0 +1,331 @@
+Date: 2025-11-28
+Purpose: Implement realistic synthetic generation modules for Investments / Capital / AMT and Family / Credits.
+
+OVERVIEW
+
+This plan defines the inputs, outputs, realism rules, sparsity-reduction thresholds, context read/write expectations, and validation rules for the following modules to be added to `generators/`:
+
+- Investments / Capital / AMT:
+  - form8949.py (Form 8949 - Detailed capital gains/losses)
+  - form2439.py (Form 2439 - Undistributed capital gains from mutual funds)
+  - form6251.py (Form 6251 - AMT calculation)
+  - form4952.py (Form 4952 - Investment interest expense)
+  - form8615.py (Form 8615 - Kiddie tax)
+
+- Family / Credits:
+  - form2441.py (Form 2441 - Child and Dependent Care Expenses)
+  - form8862.py (Form 8862 - EIC reinstatement)
+  - form8839.py (Form 8839 - Adoption Credit)
+  - form8867.py (Form 8867 - Paid Preparer Due Diligence)
+  - form972.py (Form 972 - Spousal Allocation)
+
+COMMON REQUIREMENTS (APPLIES TO ALL MODULES)
+
+- Inputs/Upstream Data:
+  - Each form MUST inspect shared `context` for upstream data: W-2s (`context['w2s']`), 1099-B (`context['1099_b']`), 1099-DIV (`context['1099_div']`), 1099-INT (`context['1099_int']`), Form 4797 (`context['4797']`), Schedule C/E/F (`context['sched_c']`, `context['sched_e']`, `context['sched_f']`), prior carryovers (`context['carryovers']`), and taxpayer metadata (`context['person_meta']`).
+  - If relevant upstream events exist (e.g., 1099-B sales), the form must generate non-zero outputs with probability >= 0.40.
+  - Standalone optional items may use lower probabilities but not below 0.15.
+
+- Context writebacks:
+  - Every module must write structured outputs back into `context` so downstream modules and Form 1040 can aggregate results. Use consistent keys where possible, e.g.:
+    - `context['sched_d']`, `context['amt']`, `context['credits']`, `context['carryovers']`, `context['itemized']`, `context['payments']`, `context['dependents']`.
+  - Also store form-specific serialized records under `context['form_<shortname>']` (e.g., `context['form_8949'] = serialized_dict`).
+
+- Serialization rules:
+  - `serialize_<form>` functions must normalize floats to two decimal places and convert `None` -> empty string in CSV-serializable dicts.
+  - Boolean flags should be Y/N or True/False consistently across forms.
+
+- Validation:
+  - Each module must implement `validate_<form>(rec, context)` returning `(bool_ok, issues_list)` verifying sums, sign conventions, and consistency with upstream data (e.g., transaction sums match totals, AMT > 0 when triggered, allowed_deduction <= investment_income, etc.).
+
+- Helpers & Population:
+  - Add/extend `generators/common.py` with helpers: `is_investor(context)`, `is_business_owner(context)`, `is_landlord(context)`, `is_farm_owner(context)`, `choose_weighted(options)`, `make_nonzero_if_triggered(value, trigger_bool, min_pct, max_pct)`, `compute_state_tax(state, amount)`, and AMT-related constants and helper functions.
+  - Use population weighting to bias who receives which forms (investors see more 8949/6251/4952; business owners see 8829/4562/3800; landlords see 8582/4835; families see 2441/8839).
+
+- Unit tests:
+  - Add tests with seeded RNG to ensure deterministic outcomes in triggered scenarios. Tests should assert that when triggers exist, forms produce at least one non-zero field and validation passes.
+
+IMPLEMENTATION: SECTION 1 — INVESTMENTS / CAPITAL / AMT
+
+1) Form 8949 — Detailed Capital Gains and Losses
+
+Context inputs:
+- `context['1099_b']`: list of sale records: {proceeds, cost_basis, date_acquired, date_sold, covered (bool), wash_sale (bool), symbol/cusip, description}
+- `context['4797']`: business sales affecting schedule D
+- `context['broker_profiles']`: optional, hints at covered vs non-covered and margin activity
+- `context['person_meta']` (investor vs casual saver)
+
+Fields / Output structure (serialized):
+- id, year
+- transactions: list of dicts {cusip, description, date_acquired, date_sold, proceeds, cost_basis, gain_loss, short_or_long ("S"/"L"), wash_sale_loss_adjustment, covered_flag}
+- totals_short_term_proceeds
+- totals_short_term_cost
+- totals_short_term_gain_loss
+- totals_long_term_proceeds
+- totals_long_term_cost
+- totals_long_term_gain_loss
+- adjustments_add (sum increasing gains)
+- adjustments_sub (sum decreasing gains)
+- net_total_gain_loss
+
+Realism rules:
+- If `context['1099_b']` exists, include all reported sales. If none, generate 0–3 plausible sales for investor profile (higher for broker profile).
+- Determine short vs long by comparing `date_sold - date_acquired` (<365 days short).
+- Compute `gain_loss = proceeds - cost_basis ± adjustments`.
+- Wash sales: if `wash_sale` flagged, assign `wash_sale_loss_adjustment` > 0 and move disallowed loss into `adjustments_add` according to IRS logic.
+- Noncovered sales can have missing or None cost basis to simulate unknown basis.
+
+Context outputs:
+- `context['form_8949'] = serialized_8949`
+- `context['sched_d']['form8949']` and aggregated `context['sched_d']['totals']` with short and long totals.
+
+Validation:
+- totals_* fields equal sums of transactions.
+- classification short/long must match dates.
+- No negative proceeds; cost_basis plausible relative to proceeds (allow small mismatches).
+
+2) Form 2439 — Undistributed Capital Gains (Mutual Funds)
+
+Context inputs:
+- `context['1099_div']` / dividend records indicating fund-level distributions
+- `context['broker_fund_positions']` or fund holdings
+
+Fields:
+- id, year, payer_name
+- box1a_total_distributions
+- box1b_ordinary_dividends
+- box1c_long_term_capital_gain_distributions
+- box2a_taxable_distributions
+- box3_nontaxable_amounts
+- box4_fed_wh (rare)
+- fund_shares_outstanding (simulated)
+- undistributed_gain_allocable (small probability)
+
+Realism rules & outputs:
+- If taxpayer holds mutual funds and `1099_div` indicates long-term cap gains, generate 2439 with p=0.25.
+- `box2a_taxable_distributions` = `box1c` + plausible ordinary adjustments.
+- Write `context['undistributed_gains']` and contribute to `context['sched_d']` and `context['1040']['capital_gains']`.
+
+3) Form 6251 — Alternative Minimum Tax (AMT)
+
+Context inputs:
+- `context['income_summary']` (AGI, regular_tax estimate)
+- Depreciation adjustments from `context['form_4562']` or `context['depreciation']`
+- `context['form3800']` and `context['credits']`
+- `context['sched_d']` (capital gains)
+- `context['1099_div']`, `context['itemized']` (SALT), `context['person_meta']` (state/status)
+- `context['carryovers']['amt_credit']`
+
+Fields:
+- id, year
+- alt_taxable_interest
+- tax_preference_items (dict/list: item, amount)
+- exemption_amount
+- taxable_amt_income
+- tentative_minimum_tax
+- regular_tax
+- amt_liability
+- amt_credit_allowed
+- amt_due_or_refund
+- amt_credit_carryforward
+
+Realism rules:
+- Trigger AMT calculation when taxpayer has large capital gains, ISO exercise events (simulate 3% chance for investor profiles), or heavy depreciation/section179 causing preference items.
+- Use approximate AMT exemption by filing status and a 26%/28% rate band for tentative_minimum_tax.
+- `amt_liability = max(0, tentative_minimum_tax - regular_tax)` and record `context['payments']['amt_due']` if positive.
+
+Validation:
+- Tentative minimum calculation consistent with preference items; liability computed correctly.
+
+4) Form 4952 — Investment Interest Expense Deduction
+
+Context inputs:
+- `context['1099_b']` (for gains), `context['1099_int']` and `context['1099_div']` (ordinary dividends), `context['investment_interest_paid']` (explicit or derived from broker profile)
+- `context['sched_a']` and itemized interest
+
+Fields:
+- id, year
+- investment_interest_paid
+- investment_income_total
+- allowed_deduction
+- carryforward_investment_interest
+
+Realism rules:
+- If taxpayer has margin interest (simulate for broker profiles at p=0.12), set `investment_interest_paid` > 0.
+- Compute allowed deduction = min(investment_interest_paid, net_investment_income). Excess becomes carryforward in `context['carryovers']['investment_interest']`.
+
+Validation:
+- allowed_deduction <= investment_interest_paid and <= investment_income_total.
+
+5) Form 8615 — Kiddie Tax
+
+Context inputs:
+- `context['person_meta']['dependents']` with ages
+- `context['dependents_income']` (1099-INT/DIV/unearned)
+- parental tax rates from `context['1040']` or simulate
+
+Fields:
+- id, year
+- child_name/ssn/age
+- unearned_income_total
+- standard_deduction_child
+- taxable_unearned
+- tax_on_child
+- amount_owed_by_child_or_parent
+
+Realism rules:
+- Apply when dependent under 19 (or under 24 and full-time student) and unearned income > threshold (~$2,300).
+- Compute tax using trust rates or parent's marginal rate depending on circumstances.
+
+Outputs:
+- `context['dependents'][i]['kiddie_tax']` and `context['payments']['kiddie_tax_withheld']` if any.
+
+IMPLEMENTATION: SECTION 2 — FAMILY / CREDITS
+
+1) Form 2441 — Child and Dependent Care Expenses
+
+Context inputs:
+- `context['person_meta']['dependents']`, `context['employment_status']` of parents, `context['childcare_payments']`, `context['w2s']` (box 10), `context['person_meta']['agi']`
+
+Fields:
+- id, year
+- qualifying_person_count
+- provider_count
+- total_work_related_expenses
+- employer_dependent_care_benefits_box10
+- allowable_expense_limit
+- credit_rate_applicable
+- credit_amount_allowed
+- carryforward_unallowed
+
+Realism rules:
+- If both parents employed -> p=0.65 for non-zero expenses; cap allowable expense at $3k (1 child) / $6k (2+).
+- Credit rate sliding scale by AGI: AGI < 15k -> 35%, AGI 15–43k decreasing linearly to 20%, AGI > 43k -> 20%.
+- Subtract employer benefits (box10) from allowable expense.
+
+Outputs:
+- `context['credits']['child_dependent_care']` and contribution to `context['1040']['line_credits']`.
+
+2) Form 8862 — EIC Reinstatement
+
+Context inputs:
+- `context['person_meta']['prior_eic_denied']` and `context['prior_years']['eic_denial_reason']`, wages (`context['w2s']`), `context['dependents']`, `context['agi']`
+
+Fields:
+- id, year
+- reason_for_prior_denial
+- eligibility_checks (residency, AGI, SSNs)
+- reinstatement_allowed (bool)
+- eic_amount_estimated
+- additional_info_requested
+
+Realism rules:
+- Only generate if prior denial exists; p=0.8 for generating 8862.
+- If reinstated, estimate EIC using a simplified table up to relevant maxima based on qualifying children.
+
+Outputs:
+- `context['credits']['eic_reinstatement']`.
+
+3) Form 8839 — Adoption Credit
+
+Context inputs:
+- `context['adoption_events']`, `context['adoption_expenses']`, `context['agi']`
+
+Fields:
+- id, year
+- qualified_expenses_total
+- taxpayer_earned_income_requirement (bool)
+- adoption_credit_limit
+- credit_allowed
+- carryforward_unallowed
+
+Realism rules:
+- Rare overall (p=0.02). If adoption event present, p=0.9 to generate.
+- Apply AGI-based phaseout for credit.
+- Unused credit may carry forward (simulate up to 5 years).
+
+Outputs:
+- `context['credits']['adoption']` and `context['carryovers']['adoption_credit']`.
+
+4) Form 8867 — Paid Preparer Due Diligence
+
+Context inputs:
+- `context['returns_prepared_by']`, `context['credits_claimed']`, `context['preparer_info']`
+
+Fields:
+- id, year
+- preparer_name, preparer_ptin
+- due_diligence_questions: dict {credit_name: passed_bool}
+- documentation_collected Y/N
+- preparer_signature_date
+- issues_flagged
+
+Realism rules:
+- If preparer present and credits claimed (EIC/CTC) generate 8867 with p=0.95.
+- Randomly fail 1 due-diligence check in 2–5% of cases; if failure occurs, set `context['audit_risk'] += 1`.
+
+Outputs:
+- `context['preparer']['due_diligence']` and `context['audit_risk']` increment.
+
+5) Form 972 — Spousal Allocation
+
+Context inputs:
+- `context['person_meta']['state']`, `context['filing_status']`, `context['spousal_income_allocation']`
+
+Fields:
+- id, year
+- jurisdiction
+- amount_allocated_to_spouse
+- taxable_amount_spouse
+- agreement_signed (Y/N)
+
+Realism rules:
+- Only for community-property states and relevant filing statuses. Amounts must match portions of upstream W-2/1099 income.
+
+Outputs:
+- `context['allocations']['spousal']`.
+
+CROSS-FORM & INTEGRATION RULES
+
+- Upstream trigger rule: If upstream indicators exist (e.g., 1099-B, broker profile, Schedule E rental losses, Section 179 assets), the corresponding forms must be generated with non-zero output at least 40% of the time.
+- Context feedback loop: All generated forms must write meaningful keys into `context` for downstream use. Use `context['form_<shortname>']` plus aggregated keys like `context['income_summary']`, `context['sched_d']`, `context['payments']`, and `context['carryovers']`.
+- Carryovers: Any limited credits/deductions must store carryover amounts under `context['carryovers']` with clear keys (e.g., `investment_interest`, `adoption_credit`, `3800`, `amt_credit`).
+- Audit risk: If unrealistic combinations are detected during validation, set/increment `context['audit_risk']`.
+
+IMPLEMENTATION NOTES FOR ENGINEERS
+
+- File names: add modules under `generators/`:
+  - `form8949.py`, `form2439.py`, `form6251.py`, `form4952.py`, `form8615.py`, `form2441.py`, `form8862.py`, `form8839.py`, `form8867.py`, `form972.py`.
+- Each module must expose:
+  - `compute_<shortname>(year, context, allow_state=True, strict_mode=False) -> Record/dataclass`
+  - `serialize_<shortname>(rec) -> dict` (CSV-safe values)
+  - `validate_<shortname>(rec, context) -> (bool, [issues])`
+- Add tests in `tests/test_generators_<shortname>.py` using seeded RNG values and minimal contexts that include upstream triggers to assert non-zero outcomes.
+- Update main batch generator to call these modules when triggers exist, and ensure `context` is the single source-of-truth passed between form computations.
+
+Sparsity Targets & Probabilities
+
+- If upstream trigger present: form generation probability >= 0.40.
+- Standalone generation probabilities by rarity:
+  - Common (8949 when 1099-B exists): 0.90
+  - Moderately common (4952 for investors with margin interest): 0.40
+  - Rare (2439, 8839, 972): 0.02–0.25 depending on trigger presence
+- Ensure `make_nonzero_if_triggered` helper enforces a minimal non-zero amount when triggered (defaults min_pct=0.02 of upstream total, max_pct=0.4).
+
+DELIVERABLES
+
+- `investments_family_plan.txt` (this file) added to repo root.
+- New generator modules in `generators/` with compute/serialize/validate functions.
+- `generators/common.py` with helper utilities.
+- Unit tests for each module.
+- Integration into the existing batch generator and updated scarcity-check scripts to include these new forms.
+
+NEXT STEPS
+
+1) Implement helpers in `generators/common.py` and add unit tests for helper behavior.
+2) Scaffold module files and run lints/tests.
+3) Implement `form8949` and its validate/serialize; run scarcity checks for capital gains flows.
+4) Implement `form6251` and test AMT interactions with depreciation/Section 179.
+5) Implement family/credits forms and run integration tests with `check_business_scarcity.py` and new `check_investments_scarcity.py`.
+
+END OF PLAN

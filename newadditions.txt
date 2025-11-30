@@ -1,0 +1,1291 @@
+INTEGRATION PLAN — FULL TAX FORM GENERATOR
+Overview / Goal
+
+Create a modular synthetic-tax-form generator that:
+
+Produces realistic, IRS-rule-aware synthetic tax forms (W-2, 1099 family, SSA, RRB, Schedules, 1040 variants, etc.)
+
+Keeps identity/payer/recipient consistency when requested (Option B — per-record identity)
+
+Handles state-level variations (multi-state wages, SDI caps, state tax withholding)
+
+Validates inter-form consistency (e.g., Schedule D -> 1040 line 7; W-2 box1 -> 1040 line 1)
+
+Exposes compute_/serialize_ functions per module and central generation + ZIP packaging in app.py
+
+Top-level files (where implemented)
+
+generators/common.py — constants (SSA caps), helpers (fake_ssn, fake_ein, fake_name), state rules, compute_state_tax, generate_random_payer(), weighted_state_choice()
+
+generators/w2.py — W-2 generator (W2Record, compute_w2, serialize_w2, enforce_strict_limits)
+
+generators/nec.py — 1099-NEC (NECRecord, compute_nec, serialize_nec)
+
+generators/int.py — 1099-INT (INTRecord, compute_1099_int, serialize_int)
+
+generators/div.py — 1099-DIV
+
+generators/b.py / generators/1099_b.py / generators/fullb.py — 1099-B (brokerage sale)
+
+generators/k.py — 1099-K (merchant payments)
+
+generators/g.py — 1099-G (unemployment, state payments)
+
+generators/misc.py — 1099-MISC
+
+generators/r.py — 1099-R (pensions/IRA distributions)
+
+generators/rrb_r.py — RRB-1099-R (Railroad retirements specifics)
+
+generators/rrb.py — RRB annuity summary generator
+
+generators/ssa.py — SSA-1099 Social Security benefits
+
+generators/c.py — 1099-C (cancellation of debt)
+
+generators/sched_*.py — Schedules (sched_1, sched_2, sched_3, sched_a, sched_b, sched_c, sched_se, sched_f, sched_d, sched_e, sched_8812, sched_eic, sched_r, etc.)
+
+generators/form_1040.py — Form 1040 (compute_1040_from_context, serialize_1040)
+
+generators/form_1040_nr.py — Form 1040-NR
+
+generators/form_1040_x.py — Form 1040-X
+
+generators/form_1040_es.py — Form 1040-ES
+
+app.py — UI / orchestrator that calls generators, bundles CSVs/ZIPs, preview area
+
+Common principles across modules
+
+Dataclasses: each form module exports a dataclass named <FORM>NameRecord with attributes for each IRS box/field.
+
+compute_* functions: generate realistic values from parameters: year, payer_name, payer_tin, recipient_name, recipient_tin, allow_state, strict_mode.
+
+serialize_* functions: return CSV-safe dicts (convert nested collections to JSON strings; normalize None -> "").
+
+Strict Mode: enforce IRS caps/limits: Social Security wage base, elective deferral limits, dependent care max, HSA max, etc.
+
+Probabilities: use realistic probabilities for uncommon boxes (e.g., backup withholding, Box 2 direct sales on NEC, Box 12 rare codes).
+
+State handling: if a state is supported in STATE_RULES use special rules (SDI, progressive brackets); else default to zero state tax and blank box14.
+
+Pairing: when Option B (per-record), generate payer info once per record and use same payer for all forms of that record. Recipient name & TIN consistent.
+
+Context shape (global)
+
+context is the single object passed to compute_1040_from_context(year, context, ...) and other higher-level calculators. It must include these keys with lists of dataclass instances (or empty list):
+
+context["w2_list"] -> list of W2Record objects (generators/w2.py)
+
+context["1099_nec"] -> list of NECRecord objects (generators/nec.py)
+
+context["1099_int"] -> list of INTRecord objects (generators/int.py)
+
+context["1099_div"] -> list of DIVRecord objects (generators/div.py)
+
+context["1099_b"] -> list of BRecord objects (generators/b.py) or sched_d_list
+
+context["1099_k"] -> list of KRecord objects (generators/k.py)
+
+context["1099_misc"] -> list of MISCRecord objects (generators/misc.py)
+
+context["1099_r"] -> list of RRecord objects (generators/r.py)
+
+context["rrb_r_list"] -> list of RRB_R_Record
+
+context["rrb_list"] -> list of RRBRecord
+
+context["ssa_list"] -> list of SSARecord
+
+context["1099_c"] -> list of CRecord
+
+context["sched_1"] -> Schedule1Record or list (if multiple)
+
+context["sched_a"] -> ScheduleARecord
+
+context["sched_b"] -> ScheduleBRecord
+
+context["sched_c_list"] -> list of ScheduleCRecords
+
+context["sched_e_list"] -> list of ScheduleERecords
+
+context["sched_d_list"] -> list of ScheduleDRecords or context["sched_d_total"]
+
+context["sched_se"] -> ScheduleSERecord
+
+context["sched_8812"] -> Schedule8812Record
+
+context["sched_eic"] -> ScheduleEICRecord
+
+context["estimated_payments"] -> list of floats
+
+context["person_meta"] -> dict for demographic flags (prev_itemized, marital_status_hint, residency, taxpayer_age, spouse_present, dependents, investor_mode) — used by schedules and 1040 variants
+
+Each record should be the actual dataclass instance created by its generator.
+
+Detailed module-by-module plan
+
+Note: each section lists
+
+filename
+
+dataclass fields (IRS boxes / internal fields)
+
+generation rules (probabilities / caps)
+
+state handling / special rules
+
+mapping into context and to Form 1040 lines
+
+validation checks
+
+W-2 (generators/w2.py)
+
+Dataclass: W2Record
+Fields (primary):
+
+id
+
+year
+
+employee_name
+
+ssn
+
+employer_ein
+
+employer_name
+
+box1_wages (Box 1)
+
+box2_federal_income_tax_withheld (Box 2)
+
+box3_ss_wages (Box 3)
+
+box4_ss_tax_withheld (Box 4)
+
+box5_medicare_wages (Box 5)
+
+box6_medicare_tax_withheld (Box 6)
+
+box7_social_security_tips (Box 7)
+
+box8_allocated_tips (Box 8)
+
+box10_dependent_care (Box 10)
+
+box11_nonqualified_deferral (Box 11)
+
+box12_codes: dict mapping code -> amount (Box 12)
+
+D (401k), E (403b), G (457b), AA (Roth 401k), BB (Roth 403b), DD (employer health), W (employer HSA), P, F ...
+
+box13_retirement_plan (Retirement plan checkbox)
+
+box13_statutory_employee (checkbox)
+
+box13_third_party_sick_pay (checkbox)
+
+box14_other: string free-text (union dues, SDI, local tax)
+
+box15_state: state code
+
+box16_state_wages: wages used for state (may be box1 or box5 depending)
+
+box17_state_income_tax: state's income tax withheld
+
+Generation rules:
+
+gross (input) -> elected_401k bounded by ELECTIVE_DEFERRAL_LIMIT_BY_YEAR[year]
+
+box3_ss_wages = min(gross, SSA_WAGE_BASE_BY_YEAR[year])
+
+box4 = box3 * SOCIAL_SECURITY_RATE
+
+box5 = gross + tips
+
+medicare: compute base MEDICARE_RATE and Additional Medicare for incomes > threshold
+
+box1_wages = gross - pre-tax elective deferrals (401k) - dependent care pre-tax
+
+box2 approx = box1 * uniform(0.10, 0.20) (synthetic FIT)
+
+Box12: include D when elected_401k > 0; include DD if employer health
+
+Box13: set retirement_plan True if D/E/AA/BB present; statutory_employee & third_party_sick_pay with rare probabilities
+
+Box14: for CA include CA SDI using min(box1, sdi_cap) * sdi_rate; NY fixed SDI; optionally local taxes for PA/OH/KY
+
+Multi-state: support multiple state records (later extension) — for now box15 is single state, but code should support box15_states: List[StateRecord] for future multi-state.
+
+Context usage:
+
+Provide instances in context["w2_list"].
+
+1040 mapping:
+
+1040 line1 (Wages) = sum(box1_wages)
+
+1040 federal_withholding += sum(box2)
+
+SSA wages used in FICA cross-checks / reporting
+
+Validation:
+
+box1 + elected_401k + dep_care == gross (within rounding)
+
+box3 <= SSA_WAGE_BASE
+
+box4 == box3 * 0.062 (approx)
+
+1099-NEC (generators/nec.py)
+
+Dataclass: NECRecord
+Fields:
+
+id, year, payer_name, payer_tin, recipient_name, recipient_tin
+
+box1_nonemployee_comp (Box 1)
+
+box2_direct_sales (checkbox)
+
+box4_federal_withheld (backup withholding)
+
+box5_state (state)
+
+box6_state_payer_id
+
+box7_state_income
+
+box8_state_tax_withheld
+
+Rules:
+
+Box1 typically >= $600 to report; generate with P(0.85) in [600,80k], else small amounts
+
+Box2 extremely rare (~1–2%): set True rarely
+
+Box4 backup withholding: rare ~2%; if present = 24% * box1
+
+State fields optional (~40%): if present compute state tax according to STATE_RULES, set box7=box1
+
+Context:
+
+Add to context["1099_nec"]
+
+1040 mapping:
+
+Other income or self-employment income (if Schedule C not used) -> Schedule 1 line / Schedule C depending on person_meta["contractor_uses_schedule_c"]
+
+If NEC considered business income (Schedule C) then goes into Schedule C net profit; else into Schedule 1 as other income.
+
+Validation:
+
+If box4 > 0, federal withholding must be <= box1
+
+box7 <= box1 (per-state wage basis)
+
+1099-INT (generators/int.py)
+
+Dataclass: INTRecord
+Fields (representative):
+
+id, year, payer_name, payer_tin, recipient_name, recipient_tin
+
+box1_interest (taxable interest)
+
+box2_early_withdrawal (penalty interest)
+
+box3_savings_treasury (taxable interest from U.S. savings bonds / treasuries)
+
+box4_fed_wh (federal income tax withheld)
+
+box5_investment_expenses (rare)
+
+box6_foreign_tax (foreign tax paid)
+
+box7_foreign_country
+
+box8_tax_exempt_interest (tax exempt interest, municipal)
+
+box9_private_activity (private activity tax-exempt)
+
+box10_market_discount
+
+box11_bond_premium_taxable
+
+box12_bond_premium_exempt
+
+box13_bond_premium_treasury
+
+box14_cusip (optional)
+
+box15_state
+
+box16_state_id
+
+box17_state_tax_withheld
+
+required_by_irs (flag)
+
+Rules:
+
+Tax-exempt interest probability adjustable via UI (default 0.12)
+
+Treasury probability adjustable (default ~0.08) — if treasury then box3 may be > 0 and box8 probably 0
+
+Backup withholding (box4) small probability: value <= 24% of interest if exists
+
+Foreign tax: if present set box6 and box7; record country string
+
+Context:
+
+Add to context["1099_int"]
+
+1040 mapping:
+
+1040 line2a = sum(box8_tax_exempt_interest)
+
+1040 line2b = sum(box1_interest)
+
+Federal withholding add box4
+
+Validation:
+
+box1 + box3 + box8 >= 0
+
+backup withholding not exceed amounts
+
+1099-DIV (generators/div.py)
+
+Dataclass: DIVRecord
+Fields:
+
+id, year, payer_name, payer_tin, recipient_name, recipient_tin
+
+box1a_total_dividends
+
+box1b_qualified_dividends
+
+box2a_total_capital_gain_distributions
+
+box2b_unrecaptured_sec1250_gain
+
+box2c_section1202_gain
+
+box2d_collectibles_gain_28pct
+
+box3_nondividend_distributions
+
+box4_fed_wh (backup withholding)
+
+box5_investment_expenses
+
+box6_foreign_tax
+
+box7_foreign_country
+
+box8_cash_liquidation
+
+box9_non_cash_liquidation
+
+box10_state_tax_withheld, box11_state_id, box12_state_income
+
+Rules:
+
+60% chance of dividends (box1a > 0)
+
+Qualified dividend <= total dividends
+
+Capital gain distributions rare (~20%)
+
+Foreign tax small probability (~6%)
+
+Withholding if present = percentage of dividend/gain
+
+Context:
+
+context["1099_div"]
+
+1040 mapping:
+
+line3b = sum(box1a_total_dividends)
+
+line3a = sum(box1b_qualified_dividends)
+
+tax withholding from box4 aggregated
+
+Validation:
+
+box1b <= box1a
+
+box4 <= (box1a + box2a)
+
+1099-B (Brokerage) (generators/b.py or fullb.py)
+
+Dataclass: BRecord
+Fields:
+
+id, year, payer_name, payer_tin, recipient_name, recipient_tin
+
+box1a_description (e.g., "23 shares AAPL")
+
+box1b_date_acquired
+
+box1c_date_sold
+
+box1d_proceeds
+
+box1e_cost_basis
+
+box2a_gain_loss_type (Short-term/Long-term)
+
+box2b_wash_sale_loss
+
+box3_fed_wh
+
+box4_noncovered (noncovered shares)
+
+box5_market_discount
+
+box6_bond_premium
+
+box7_fatca
+
+box8_state, box9_state_id, box10_state_tax_withheld
+
+Rules:
+
+Proceeds and basis generated plausibly; gain = proceeds - basis
+
+Date logic: acquired < sold; short-term if held < 1 year
+
+Wash sale applicable small probability (~3%); reduces cost basis or shows box2b
+
+Broker reported vs noncovered flag: sometimes basis is blank -> need user computation
+
+Context:
+
+Add to context["1099_b"] and context["sched_d_list"]
+
+1040 mapping:
+
+Schedule D totals feed into 1040 line 7 (net capital gain)
+
+For wash sales, ensure cost basis adjusted when computing gains
+
+Validation:
+
+date_acquired < date_sold
+
+box1e <= box1d possible but gains can be negative
+
+1099-K (generators/k.py)
+
+Dataclass: KRecord
+Fields:
+
+id, year, payer_name, payer_tin, recipient_name, recipient_tin
+
+box1a_gross (total payments)
+
+box1b_gross (gross per card / merchant)
+
+box2_merchant_category_code (optional)
+
+box3_number_of_transactions
+
+box4_fed_wh
+
+box5_state
+
+box6_state_id
+
+box7_state_tax_withheld
+
+Rules:
+
+Often for gig economy; large amounts for high-volume sellers
+
+May duplicate amounts reported on 1099-NEC/SE; generator can intentionally create overlap or separation
+
+Context:
+
+context["1099_k"]
+
+Mapping:
+
+May feed into Schedule C or Schedule E depending on business type
+
+Validation:
+
+box1a >= box1b typically (if replicate)
+
+if box4 exists it shouldn't exceed box1a
+
+1099-G (generators/g.py)
+
+Dataclass: GRecord
+Fields:
+
+unemployment compensation
+
+state tax refunds
+
+taxable grants
+
+box4_fed_wh etc.
+
+Rules:
+
+Unemployment amounts: typical range small to mid
+
+State tax refunds: appear if prior-year itemized; add to sched1 taxable refunds when applicable
+
+Context:
+
+context["1099_g"]
+
+Mapping: taxable refunds -> Schedule 1 line and 1040 other income if required
+
+Validation:
+
+If state refund reported, check context.person_meta.prev_itemized to decide whether taxable portion present
+
+1099-MISC (generators/misc.py)
+
+Dataclass: MISCRecord
+Fields relate to box1 rents, box2 royalties, box3 other income, box4 federal withholding, box5 fishing proceeds, box6 medical, box7 nonemployee comp, box8 substitute payments, box9 direct sales (checkbox), box10 crop insurance, box11 fees, box12 excess gov pay, box13 state, etc.
+
+Rules:
+
+MISC vs NEC: if nonemployee compensation > 600 and payer indicates NEC form, use NEC; MISC used for rents, royalties etc.
+
+state optional
+
+Context:
+
+context["1099_misc"]
+
+Mapping to 1040 or Schedule E/C depending on item type (rent->Sched E; royalties->Sched E or 1040; box7 nonemployee comp often NEC instead)
+
+Validation:
+
+Mutually exclusive with NEC for nonemployee comp unless desired
+
+1099-R / RRB-1099-R / RRB (generators/r.py, rrb_r.py, rrb.py)
+
+Fields:
+
+box1_gross_distribution
+
+box2a_taxable_amount
+
+box4_fed_wh (maybe)
+
+box5_employee_contributions (tax-free portion)
+
+box6_distribution_code (common list: 1,2,3,A,B,... or letters in simplified set)
+
+state parts
+
+Rules:
+
+Taxable amount ≤ gross; withholding small probability; distribution code pick from common types (normal distribution, early distribution, death benefit etc.)
+
+RRB differs in payer name default
+
+Context:
+
+context["1099_r"], context["rrb_r_list"], context["rrb_list"]
+
+Mapping:
+
+1040 line 4/5 pensions/IRA/SS mapping uses box2a as taxable
+
+Validation:
+
+box2a <= box1
+
+state mapping: box10/state amounts consistency
+
+1099-C (c.py)
+
+Fields:
+
+box1_cancellation_of_debt
+
+box2_interest
+
+box3_date_of_cancellation
+
+box4_lender_identification
+
+box5_fed_wh (rare)
+
+box6_state_tax_withheld
+
+box7_state_id
+
+box8_state_income
+
+Rules:
+
+generate cancellation amount realistically; foreign state handling optional
+
+Context:
+
+context["1099_c"]
+
+Mapping:
+
+1040 other income (Schedule 1) — cancelled debt may be taxable (with exceptions)
+
+Validation:
+
+box5 small, not exceeding box1
+
+SSA-1099 (generators/ssa.py)
+
+Fields:
+
+box1_total_social_security_benefits
+
+box2_medicare_premiums
+
+box3_net_benefit (box1 - box2)
+
+box4_fed_wh
+
+state withholdings
+
+Rules:
+
+Determine taxable portion later (1040 provisional income rule). Generate Medicare premiums occasionally.
+
+Context:
+
+context["ssa_list"]
+
+Mapping:
+
+provisional income used to compute taxable SS (see 1040 computation routine)
+
+Validation:
+
+box3 = box1 - box2
+
+RRB (generators/rrb.py)
+
+Fields:
+
+box1_total_annuities
+
+box2_medicare_premiums
+
+box3_taxable_amount
+
+box4_fed_wh
+
+state fields
+
+Rules:
+
+Similar to SSA but for Railroad benefits
+
+Context:
+
+context["rrb_list"]
+
+Mapping: as 1099-R
+
+Schedule C (generators/sched_c.py)
+
+Fields:
+
+gross_receipts
+
+returns_allowances
+
+cost_of_goods_sold
+
+gross_profit
+
+expenses categories (advertising, car, contract_labor,..)
+
+net_profit_or_loss
+
+self_employment_tax (computed or separate schedule SE)
+
+employer tax liabilities? (not necessary)
+
+Rules:
+
+If NEC present and person flagged as business, map NEC box1s into gross_receipts (or create both)
+
+Expenses realistic percent ranges depending on business type
+
+Context:
+
+context["sched_c_list"]
+
+Mapping: net_profit_or_loss -> Schedule 1 business income and Schedule SE for SE tax -> 1040 adjustments (half SE tax deductible)
+
+Validation:
+
+net_profit = gross_receipts - sum(expenses) - COGS
+
+negative net_profit allowed -> loss flows to Schedule 1
+
+Schedule E (generators/sched_e.py)
+
+Fields:
+
+rental property items: rents received, expenses, depreciation, net_rental (loss/profit)
+
+royalties
+
+partnership K-1, S-corp K-1 pass-through items
+
+Rules:
+
+For rental, create multiple property entries with rent amounts and expenses
+
+Net rental is aggregated
+
+Context:
+
+context["sched_e_list"]
+
+Mapping: net_rental -> 1040 Schedule 1 other income or losses
+
+Validation:
+
+net_rental = rent_income - expenses - depreciation
+
+Schedule D (generators/sched_d.py)
+
+Fields:
+
+short_term_gain_total
+
+long_term_gain_total
+
+net_capital_gain_loss
+
+carryovers
+
+Rules:
+
+Use 1099-B records to compute short/long term sums
+
+If no 1099-B but user has brokerage with "fullb", derive from that
+
+Context:
+
+context["sched_d_list"] or context["sched_d_total"]
+
+Mapping: 1040 line 7 = net capital gain (after QBI?)
+
+Validation: net = short - short_losses + long - long_losses
+
+Schedule SE (generators/sched_se.py)
+
+Fields:
+
+net_self_employment_income
+
+self_employment_tax
+
+deductible_half_se_tax (equals 0.5 * self_employment_tax)
+
+Rules:
+
+If Schedule C present net_profit > 0 compute SE tax = net_profit * 0.9235 * self_employment_tax_rate (approx 15.3% less employer share)
+
+Deductible half flows to Schedule 1 adjustments
+
+Context:
+
+context["sched_se"]
+
+Mapping: adjustment -> 1040 line10_adjustments
+
+Validation:
+
+half_deuctible = round(self_employment_tax / 2,2)
+
+Schedule A (generators/sched_a.py)
+
+Fields:
+
+medical_dental
+
+state_local_taxes (SALT; capped in rules)
+
+mortgage_interest
+
+charitable_gifts
+
+casualty_losses
+
+total_itemized
+
+Rules:
+
+Decide if taxpayer itemizes (compare to STANDARD_DEDUCTION in form_1040), set totals accordingly
+
+SALT cap optionally enforced (if simulating post-cap)
+
+Context:
+
+context["sched_a"]
+
+Mapping: affects 1040 deduction determination
+
+Validation:
+
+total_itemized = sum components
+
+Schedule B (generators/sched_b.py)
+
+Fields:
+
+interest_total
+
+dividend_total
+
+foreign_accounts_checkboxes
+
+FBAR/FinCEN flags (optional)
+
+Rules:
+
+Pull sums from 1099-INT and 1099-DIV for interest & dividend totals
+
+Context:
+
+context["sched_b"]
+
+Mapping: 1040 lines 2 and 3; foreign tax info used for foreign tax credit if present
+
+Validation:
+
+interest_total == sum(1099-INT box1 + other interest sources)
+
+Schedule R (elderly/disabled credit) (generators/sched_r.py)
+
+Fields:
+
+taxable_amounts relevant to credit
+
+computed credit_amount
+
+Rules:
+
+If person_age >= threshold and income in range compute credit
+
+Context:
+
+context["sched_r"]
+
+Mapping: nonrefundable credit on 1040 (sched_3 or direct)
+
+Schedule 8812 (generators/sched_8812.py)
+
+Fields:
+
+children_count
+
+qualifying_children_count
+
+child_tax_credit_values
+
+additional_child_tax_credit (refundable part)
+
+Rules:
+
+Compute CTC and refundable amount based on incomes and dependents
+
+Context:
+
+context["sched_8812"]
+
+Mapping: refundable credit to 1040 refundable credits
+
+Schedule EIC (Earned Income Credit) (generators/sched_eic.py)
+
+Fields:
+
+earned_income
+
+qualifying_children_count
+
+eic_amount
+
+Rules:
+
+Use lookup ratios for EIC based on filing status and kids (approx table) — synthetic approximate allowed
+
+Context:
+
+context["sched_eic"]
+
+Mapping: refundable credit to 1040
+
+Schedule F (farming) and other schedules (generators/sched_f.py)
+
+Fields:
+
+farm_gross_income
+
+expenses
+
+net_farming_income
+
+Rules:
+
+If taxpayer flagged as farmer create nonzero values
+
+Context:
+
+context["sched_f"]
+
+Schedules 2 & 3 (Additional taxes & credits) (generators/sched_2.py / sched_3.py)
+
+Fields:
+
+various tax amounts that don't fit main forms (AMT, excess premium tax credit repayment, etc.)
+
+credits lists for schedule 3: foreign tax credit, education credits, general business credit
+
+Rules:
+
+Create plausible small amounts if relevant forms appear (e.g., foreign tax credit if box6 foreign tax present on 1099-DIV)
+
+Context:
+
+context["sched_2"], context["sched_3"]
+
+1040 Family
+
+Files:
+
+generators/form_1040.py (core)
+
+generators/form_1040_nr.py
+
+generators/form_1040_x.py
+
+generators/form_1040_es.py
+
+Fields / mapping (line-level):
+Refer to compute_1040_from_context implementation for mapping. Key mapping summary:
+
+Income:
+
+line1 wages = sum(w2.box1_wages)
+
+line2a tax-exempt interest = sum(1099-INT.box8)
+
+line2b taxable interest = sum(1099-INT.box1)
+
+line3b ordinary dividends = sum(1099-DIV.box1a)
+
+line3a qualified dividends = sum(1099-DIV.box1b)
+
+line4a/b IRA distributions = sum(1099-R.box1 / box2a)
+
+line5a/b pensions = sum(1099-R.box1 / box2a) (depending on classification)
+
+line6a/b social security = sum(SSA.box1 / taxable computed per provisional income rules)
+
+line7 capital gain = net from Schedule D / 1099-B
+
+line8 other income = Schedule 1 totals (NEC if not Schedule C, 1099-C cancellation, unemployment 1099-G if taxable, rental net loss/ profit only if goes here)
+
+Adjustments:
+
+Schedule 1 adjustments include Schedule SE deductible half, IRA deduction, student loan interest, HSA, educator expenses (derived from context flags)
+
+Deductions:
+
+Use schedule A if present with total_itemized > standard deduction for filing status, else standard deduction from STANDARD_DEDUCTION map.
+
+Tax computation:
+
+compute_tax_from_brackets(taxable_income, filing_status) using TAX_BRACKETS. Replace with year-precise bracket tables as needed.
+
+Credits:
+
+Nonrefundable: sum schedule 3 items
+
+Refundable: Schedule EIC and Schedule 8812 outputs
+
+Payments:
+
+Withholding aggregated from W-2 box2 + 1099 backup withholding boxes + 1099-INT/1099-DIV boxes with box4_fed_wh
+
+Estimated payments from context.estimated_payments
+
+Result:
+
+total_payments vs total_tax => refund or amount owed
+
+Validation:
+
+AGI equals sum(all income lines) - adjustments
+
+total_tax approx compute from brackets
+
+refundable credits should not exceed eligible amounts per child / EIC rules (approx)
+
+1040-NR, 1040-X, 1040-ES integration
+
+1040-NR: treat many forms as US-sourced; mostly similar mapping but apply simplified taxation rules (ECI vs FDAP).
+
+1040-X: take original and corrected Form1040 objects and compute difference. Provide reason_for_amendment string.
+
+1040-ES: compute expected tax next year from approximate Form1040, split into 4 quarterly payments.
+
+W-7, W-4P, W-4 modules (generators/w7.py, w4p.py, w4.py)
+
+Files: generate minimal dataclasses to simulate withholding allowances / ITIN requests / pension withholding forms.
+
+W-7: fields for applicant name, foreign address, reason code, supporting docs flag. Generate rare positive instances (only for non-SSN tests in synthetic data).
+
+W-4/W-4P: approximation of withholding allowances, filing status, dependents, additional withholding amounts — used to determine withholding rates on W-2 generation (optional).
+
+Context mapping:
+
+When computing W-2 federal withholding, optionally use W-4 values to compute a better synthetic withholding.
+
+App integration & pairing (app.py)
+
+UI controls:
+
+tax year selector (2023–2025)
+
+number of records
+
+which forms to generate (multi-select)
+
+strict_mode flag
+
+randomize_payer flag
+
+pair_in_folders checkbox (Option B)
+
+Main orchestration:
+
+For each record, choose payer via common.generate_random_payer() (if randomize), else fixed default
+
+Pick recipient name & TIN via fake_name() & fake_ssn()
+
+For selected forms, call compute_* functions with consistent payer/recipient
+
+Add generated records to corresponding lists and to context
+
+After batch done, call compute_1040_from_context(year, context, filing_status, dependents) for each record if desired (option)
+
+Serialize into CSV files per record; either provide individual CSV downloads or zipped folder (pair_in_folders creates folder per-record with all forms inside)
+
+Preview: show first record for each requested form via serialize_* dataframes
+
+Validation functions (recommended)
+
+Implement per-module validate_<form>(rec) returning (ok: bool, issues: List[str]).
+
+Implement global validate_context(context) that:
+
+Ensures sums match (e.g., sum W-2 wages + other income equals 1040 income items)
+
+Flag impossible values (negative wages, SS tax withheld > maximum possible)
+
+Ensure multi-state wages sum <= gross wages
+
+Run validations after generation and present summary in UI
+
+State rules specifics
+
+STATE_RULES in common.py contains entries for some states with:
+
+wage_rule: "box1" or "medicare" (which W-2 box is used for state wages)
+
+tax_rate: flat rate or
+
+progressive: list of (threshold, rate) brackets
+
+sdi_rate, sdi_cap for CA
+
+For unsupported states default box17_state_income_tax = 0, box16_state_wages = "" (empty) or set to 0.
+
+Implementation notes:
+
+Implement compute_state_tax(state, wages) in common.py. Use STATE_RULES; for unknown states return 0.
+
+For multiple states: W2Record may accept box15_states: List[StateRecord] where StateRecord = {state, wages, tax_withheld, employer_id} and serialize flatten into semicolon-delimited string.
+
+Cross-form constraints & rules (important!)
+
+Social Security wage base cap: rec.box3_ss_wages ≤ SSA_WAGE_BASE_BY_YEAR[year]
+
+Medicare additional tax applies to wages > ADDITIONAL_MEDICARE_THRESHOLD (per taxpayer)
+
+Elective deferral limit per year (401k/403b) from ELECTIVE_DEFERRAL_LIMIT_BY_YEAR
+
+Dependent care FSA capped at $5,000
+
+HSA contribution cap approx (used example 8300)
+
+SDI caps for specific states (CA uses sdi_cap)
+
+1099-B wash sale handling must affect cost basis/gain computations used in Schedule D
+
+Multi-state wages for multi-state employees must sum to total wages; state withholdings correspondingly split
+
+1099-K gross > 20k & transactions > 200 applies historically, but with new thresholds vary; keep it synthetic and optionally adjustable
+
+Backup withholding typically 24% of reportable amount when enforced
+
+Serialization conventions
+
+For CSVs:
+
+convert dicts (box12_codes) to JSON strings
+
+convert lists (other_income) to JSON strings
+
+convert booleans to TRUE/FALSE or 1/0 consistently
+
+convert None to empty string ""
+
+Ensure numeric formatting consistent: 2 decimal places
+
+Copilot implementation prompt & step-by-step (copy-paste)
+
+(Short instruction to paste into Copilot to implement each module)
+
+# Copilot instructions:
+- Create module file `generators/<form>.py`.
+- Define dataclass <FormRecord> with fields exactly as specified in the plan.
+- Implement `compute_<form>(year, payer_name, payer_tin, recipient_name, recipient_tin, allow_state=True, strict_mode=False, **kwargs)` returning dataclass instance:
+  - Use `random` to create realistic values.
+  - Enforce IRS caps in strict_mode (use functions from generators/common.py).
+- Implement `serialize_<form>(rec)` returning a dict safe for CSV: convert nested/dicts -> json.dumps, None -> "".
+- Add `validate_<form>(rec)` to check per-form invariants.
+- Add unit test sample in `tests/test_<form>.py` verifying invariants (e.g., box3 <= SSA cap).
+
+
+Additional implementation details to improve realism
+
+Use weighted_state_choice() from common.py to pick states more likely CA/NY/TX/FL/PA.
+
+Use payer pool PAYER_NAMES with realistic EINs via fake_ein() from common.py.
+
+Create generate_batch(...) in app.py with consistent pairing options.
+
+Allow toggles in UI for: strict_mode, randomize_payer, pair_in_folders, include_1040_summary.
+
+Example context flow for a single paired record (Option B)
+
+payer_name, payer_tin = generate_random_payer()
+
+recipient_name = fake_name() ; recipient_tin = fake_ssn()
+
+generate W-2 -> w = compute_w2(...); w.employee_name = recipient_name; w.ssn = recipient_tin
+
+generate 1099-NEC -> n = compute_nec(..., recipient_name, recipient_tin)
+
+generate 1099-INT -> i = compute_1099_int(...)
+
+generate other forms (DIV, B, MISC...) as chosen
+
+Build context = {"w2_list": [w], "1099_nec": [n], "1099_int": [i], ...}
+
+f1040 = compute_1040_from_context(year, context, filing_status, dependents)
+
+Validation / QA checks to run at end of batch generation
+
+For each W-2: assert box3_ss_wages <= SSA_WAGE_BASE_BY_YEAR[year]
+
+For each W-2: assert abs(box1_wages + box12_pre_tax_sum + box10 + other_pre_tax - gross) < small_epsilon
+
+For each NEC: assert box4_federal_withheld <= box1_nonemployee_comp
+
+For each 1099-B: date_acquired < date_sold
+
+For each context -> 1040 aggregation: check agi == computed_sum_from_income_lines - adjustments within tolerance
+
+For multi-state: ensure sum(state_wages) <= total wages
+
+File-by-file minimal TODO checklist for Copilot
+
+(Place into a single prompt to generate all modules)
+
+Create/Update generators/common.py with:
+
+SSA_WAGE_BASE_BY_YEAR, SOCIAL_SECURITY_RATE, MEDICARE_RATE, ADDITIONAL_MEDICARE_RATE, ADDITIONAL_MEDICARE_THRESHOLD, ELECTIVE_DEFERRAL_LIMIT_BY_YEAR, STATE_RULES, ALL_STATES, PAYER_NAMES, fake_ein(), fake_ssn(), fake_name(), weighted_state_choice(), compute_state_tax(), generate_random_payer()
+
+Implement every generators/<form>.py file as above with compute_ / serialize_ / optional validate_.
+
+Update app.py to orchestrate batch generation and build ZIPs with pairing folder option.
+
+Add strict_mode logic hooked via enforce_strict_limits() in relevant generators.
+
+Add unit tests for cap enforcement and aggregate consistency.
+
+Example CSV headers (one per form)
+
+W-2 CSV header example:
+
+id,year,employee_name,ssn,employer_ein,employer_name,box1_wages,box2_federal_income_tax_withheld,box3_ss_wages,box4_ss_tax_withheld,box5_medicare_wages,box6_medicare_tax_withheld,box7_social_security_tips,box8_allocated_tips,box10_dependent_care,box11_nonqualified_deferral,box12_codes,box13_retirement_plan,box13_statutory_employee,box13_third_party_sick_pay,box14_other,box15_state,box16_state_wages,box17_state_income_tax
+
+
+1099-NEC CSV header example:
+
+id,year,payer_name,payer_tin,recipient_name,recipient_tin,box1_nonemployee_comp,box2_direct_sales,box4_federal_withheld,box5_state,box6_state_payer_id,box7_state_income,box8_state_tax_withheld
+
+
+1099-INT CSV header example:
+(as per fields above — include box1..box17 and required_by_irs and notes)
+
+... Similar for other forms; follow dataclass attribute ordering.
+
+Edge cases & recommended knobs (UI)
+
+Master probabilities: make global UI sliders to tune how often rare boxes appear (backup withholding, tax-exempt interest, direct sales, NEC box2).
+
+Investor mode: toggle to create many 1099-B/1099-DIV/1099-INT records for an investor profile.
+
+Contractor mode: toggle to route NEC amounts into Schedule C rather than Schedule 1.
+
+Multi-state employee toggle: split wages across states (construct box15_states list)
+
+Year override: allow year-specific rules (SSA cap, 401k limits, standard deduction) from constants in common.py
+
+Implementation timeline (developer steps)
+
+Finalize generators/common.py helpers & constants.
+
+Implement simplest forms (w2.py, nec.py, int.py) with compute/serialize/validate.
+
+Hook into app.py for batch generation & preview.
+
+Implement 1099-B/1099-DIV/1099-MISC/1099-K.
+
+Implement schedules required by 1040 (sched_1, sched_se, sched_d, sched_c).
+
+Implement form_1040.py compute function to aggregate context.
+
+Add tests and validate cross-form consistency.
+
+Add advanced features (pairing, multi-state wages, UI sliders)
+
+Example small checklist for Copilot to generate code for a module (single snippet)
+
+# implement generators/nec.py
+- define NECRecord dataclass with fields
+- implement compute_nec(year, payer_name, payer_tin, recipient_name, recipient_tin, allow_state=True) using rules above
+- implement serialize_nec(rec)
+- add simple validate_nec(rec) to assert box1 >= 0 and box4 <= box1

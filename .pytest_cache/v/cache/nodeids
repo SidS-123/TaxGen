@@ -1,0 +1,21 @@
+[
+  "tests/test_fbar_8938.py::test_fbar_not_required_for_small_accounts",
+  "tests/test_fbar_8938.py::test_fbar_triggers_when_8938_over_threshold",
+  "tests/test_form2439.py::test_form2439_basic",
+  "tests/test_form2441.py::test_form2441_basic",
+  "tests/test_form4952.py::test_form4952_basic",
+  "tests/test_form6251.py::test_form6251_depr_and_gains",
+  "tests/test_form8615.py::test_form8615_basic",
+  "tests/test_form8839.py::test_form8839_basic",
+  "tests/test_form8862.py::test_form8862_basic",
+  "tests/test_form8867.py::test_form8867_basic",
+  "tests/test_form8949.py::test_form8949_with_1099b",
+  "tests/test_form972.py::test_form972_basic",
+  "tests/test_generators.py::test_8949_compute_and_validate",
+  "tests/test_generators.py::test_generators_compute_serialize_validate[generators.form_5695-compute_5695-serialize_5695-validate_5695-credits]",
+  "tests/test_generators.py::test_generators_compute_serialize_validate[generators.form_8889-compute_8889-serialize_8889-validate_8889-hsa]",
+  "tests/test_generators.py::test_generators_compute_serialize_validate[generators.form_8911-compute_8911-serialize_8911-validate_8911-credits]",
+  "tests/test_generators.py::test_generators_compute_serialize_validate[generators.form_8936-compute_8936-serialize_8936-validate_8936-credits]",
+  "tests/test_generators.py::test_generators_compute_serialize_validate[generators.form_8962-compute_8962-serialize_8962-validate_8962-credits]",
+  "tests/test_nonzero_rates.py::test_min_nonzero_rates"
+]
